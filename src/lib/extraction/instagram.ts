@@ -3,6 +3,7 @@ import { ExtractionResult, MediaItem } from "@/lib/types";
 import { parseInstagramUsername } from "@/lib/resolve-link";
 import {
   getInstagramUserAgent,
+  instagramCookieValue,
   redactInstagramCookieValues,
 } from "@/lib/instagram-session";
 
@@ -350,6 +351,11 @@ async function resolveUserId(
 ): Promise<{ ok: true; userId: string } | { ok: false; error: string }> {
   const query = `username=${encodeURIComponent(username)}`;
   const notes: string[] = [];
+  // Guard against extracting the DEDICATED account's own id from a
+  // page blob that mentions the target near the viewer's own data.
+  const ownId = instagramCookieValue(sessionCookie, "ds_user_id");
+  const accept = (id: string | null): string | null =>
+    id && id !== ownId ? id : null;
 
   const viaWww = await igApiGet(
     `https://www.instagram.com/api/v1/users/web_profile_info/?${query}`,
@@ -358,7 +364,7 @@ async function resolveUserId(
     { step: "profile lookup (www)" }
   );
   if (viaWww.ok) {
-    const id = userIdFromProfileJson(viaWww.json);
+    const id = accept(userIdFromProfileJson(viaWww.json));
     if (id) return { ok: true, userId: id };
   } else if (viaWww.sessionInvalid) {
     return { ok: false, error: viaWww.error };
@@ -372,7 +378,7 @@ async function resolveUserId(
     { step: "profile lookup (mobile)", mobile: true }
   );
   if (viaMobile.ok) {
-    const id = userIdFromProfileJson(viaMobile.json);
+    const id = accept(userIdFromProfileJson(viaMobile.json));
     if (id) return { ok: true, userId: id };
   } else if (viaMobile.sessionInvalid) {
     return { ok: false, error: viaMobile.error };
@@ -380,17 +386,53 @@ async function resolveUserId(
   notes.push(`mobile: ${routeNote(viaMobile)}`);
 
   const viaPage = await userIdFromProfilePage(username, sessionCookie);
-  if (viaPage.id) return { ok: true, userId: viaPage.id };
+  const pageId = accept(viaPage.id);
+  if (pageId) return { ok: true, userId: pageId };
   notes.push(`page: ${viaPage.note}`);
 
   const viaEmbed = await userIdFromEmbedPage(username, sessionCookie);
-  if (viaEmbed.id) return { ok: true, userId: viaEmbed.id };
+  const embedId = accept(viaEmbed.id);
+  if (embedId) return { ok: true, userId: embedId };
   notes.push(`embed: ${viaEmbed.note}`);
+
+  const viaStories = await userIdFromStoriesPage(username, sessionCookie);
+  const storiesId = accept(viaStories.id);
+  if (storiesId) return { ok: true, userId: storiesId };
+  notes.push(`stories: ${viaStories.note}`);
+
+  const viaA1 = await userIdFromLegacyJson(username, sessionCookie);
+  const a1Id = accept(viaA1.id);
+  if (a1Id) return { ok: true, userId: a1Id };
+  notes.push(`a1: ${viaA1.note}`);
 
   return {
     ok: false,
     error: `profile lookup failed for @${username} — ${notes.join(" | ")}`,
   };
+}
+
+/**
+ * The numeric id nearest to a `"username":"<name>"` mention in
+ * embedded JSON text — checks up to 6 mentions, ±4000 chars each,
+ * and accepts quoted or bare-number id/pk values.
+ */
+function idNearUsername(text: string, username: string): string | null {
+  const needle = `"username":"${username}"`;
+  let at = text.indexOf(needle);
+  let tries = 0;
+  while (at >= 0 && tries < 6) {
+    const window = text.slice(
+      Math.max(0, at - 4000),
+      at + needle.length + 4000
+    );
+    const near =
+      window.match(/"id"\s*:\s*"?(\d{5,})"?/) ??
+      window.match(/"pk"\s*:\s*"?(\d{5,})"?/);
+    if (near) return near[1];
+    at = text.indexOf(needle, at + needle.length);
+    tries++;
+  }
+  return null;
 }
 
 /**
@@ -433,25 +475,29 @@ async function userIdFromProfilePage(
 
   const direct =
     text.match(/"profilePage_(\d+)"/) ??
-    text.match(/"user_id"\s*:\s*"(\d+)"/) ??
-    text.match(/"owner_id"\s*:\s*"(\d+)"/) ??
-    text.match(/"pk"\s*:\s*"(\d+)"/);
+    text.match(/"user_id"\s*:\s*"?(\d{5,})"?/) ??
+    text.match(/"owner_id"\s*:\s*"?(\d{5,})"?/) ??
+    text.match(/"pk"\s*:\s*"?(\d{5,})"?/);
   if (direct) return { id: direct[1], note: "ok" };
 
-  // Windowed search: the "id" nearest to this username's own mention.
+  const near = idNearUsername(text, username);
+  if (near) return { id: near, note: "ok" };
+
+  // Diagnostic: show what actually surrounds the username's first
+  // mention, so the payload's real shape is visible in the error.
   const needle = `"username":"${username}"`;
   const at = text.indexOf(needle);
-  if (at >= 0) {
-    const window = text.slice(
-      Math.max(0, at - 4000),
-      at + needle.length + 4000
-    );
-    const near = window.match(/"id"\s*:\s*"(\d+)"/);
-    if (near) return { id: near[1], note: "ok" };
-  }
+  const glimpse =
+    at >= 0
+      ? redactInstagramCookieValues(
+          text.slice(Math.max(0, at - 120), at + needle.length + 160)
+        )
+          .replace(/\s+/g, " ")
+          .trim()
+      : "username absent from page text";
   return {
     id: null,
-    note: `no id markers in page (HTTP ${status}, ${html.length} bytes)`,
+    note: `no id markers in page (HTTP ${status}, ${html.length} bytes; near: ${glimpse})`,
   };
 }
 
@@ -488,15 +534,105 @@ async function userIdFromEmbedPage(
 
   const text = unescapeJsonText(html);
   const found =
-    text.match(/"owner"\s*:\s*{\s*"id"\s*:\s*"(\d+)"/) ??
-    text.match(/"user_id"\s*:\s*"(\d+)"/) ??
-    text.match(/"owner_id"\s*:\s*"(\d+)"/) ??
-    text.match(/"pk"\s*:\s*"(\d+)"/);
+    text.match(/"owner"\s*:\s*{\s*"id"\s*:\s*"?(\d{5,})"?/) ??
+    text.match(/"user_id"\s*:\s*"?(\d{5,})"?/) ??
+    text.match(/"owner_id"\s*:\s*"?(\d{5,})"?/) ??
+    text.match(/"pk"\s*:\s*"?(\d{5,})"?/);
   if (found) return { id: found[1], note: "ok" };
+  const nearEmbed = idNearUsername(text, username);
+  if (nearEmbed) return { id: nearEmbed, note: "ok" };
   return {
     id: null,
     note: `no id markers in embed page (HTTP ${status}, ${html.length} bytes)`,
   };
+}
+
+/**
+ * Id lookup from the stories viewer page: when the account has a
+ * live story, the page's embedded reel payload carries the owner's
+ * user object (pk + username) — the id can be read from the same
+ * neighbourhood pattern as the profile page.
+ */
+async function userIdFromStoriesPage(
+  username: string,
+  sessionCookie: string
+): Promise<{ id: string | null; note: string }> {
+  let html: string;
+  let status = 0;
+  try {
+    const res = await igFetch(
+      `https://www.instagram.com/stories/${encodeURIComponent(username)}/`,
+      {
+        "User-Agent": getInstagramUserAgent(),
+        "Accept-Language": "en-US,en;q=0.9",
+        Cookie: sessionCookie,
+      },
+      AbortSignal.timeout(IG_TIMEOUT_MS)
+    );
+    status = res.status;
+    if (!res.ok) return { id: null, note: `HTTP ${status}` };
+    html = await res.text();
+  } catch (err) {
+    return {
+      id: null,
+      note: `request failed: ${redactInstagramCookieValues((err as Error).message)}`,
+    };
+  }
+  if (html.includes("/accounts/login")) {
+    return { id: null, note: `login wall (HTTP ${status})` };
+  }
+  const text = unescapeJsonText(html);
+  const near = idNearUsername(text, username);
+  if (near) return { id: near, note: "ok" };
+  return {
+    id: null,
+    note: `no id near username in stories page (HTTP ${status}, ${html.length} bytes)`,
+  };
+}
+
+/**
+ * Id lookup from the legacy ?__a=1 JSON route — long deprecated, but
+ * it still answers for some sessions and costs one GET to rule out.
+ */
+async function userIdFromLegacyJson(
+  username: string,
+  sessionCookie: string
+): Promise<{ id: string | null; note: string }> {
+  let text: string;
+  let status = 0;
+  try {
+    const res = await igFetch(
+      `https://www.instagram.com/${encodeURIComponent(username)}/?__a=1&__d=dis`,
+      {
+        "User-Agent": getInstagramUserAgent(),
+        "Accept-Language": "en-US,en;q=0.9",
+        Cookie: sessionCookie,
+        "X-IG-App-ID": IG_APP_ID,
+      },
+      AbortSignal.timeout(IG_TIMEOUT_MS)
+    );
+    status = res.status;
+    if (!res.ok) return { id: null, note: `HTTP ${status}` };
+    text = await res.text();
+  } catch (err) {
+    return {
+      id: null,
+      note: `request failed: ${redactInstagramCookieValues((err as Error).message)}`,
+    };
+  }
+  try {
+    const json = JSON.parse(text) as Record<string, unknown>;
+    const graphqlUser = (json?.graphql as Record<string, unknown> | undefined)
+      ?.user as Record<string, unknown> | undefined;
+    const raw = graphqlUser?.id ?? userIdFromProfileJson(json);
+    if (raw != null) return { id: String(raw), note: "ok" };
+    return { id: null, note: `JSON without a user id (HTTP ${status})` };
+  } catch {
+    return {
+      id: null,
+      note: `non-JSON answer (HTTP ${status}, ${text.length} bytes)`,
+    };
+  }
 }
 
 /**
