@@ -124,23 +124,15 @@ export async function fetchAndParseInstagramMedia(
   if (!resolved.ok) return { ok: false, error: resolved.error };
   const userId = resolved.userId;
 
-  // Step 2: the account's live story reel (mobile host first — the
-  // www host 404s this endpoint for web sessions).
-  const story = await fetchStoryReel(userId, username, sessionCookie);
+  // Step 2: the account's live story items — the api/v1 feed first,
+  // the stories viewer page's embedded payload as fallback (the api
+  // family 404s for this session; see fetchStoryItems).
+  const story = await fetchStoryItems(username, userId, sessionCookie);
   if (!story.ok) return { ok: false, error: story.error };
-
-  const reel = story.json?.reel as
-    | { items?: IgStoryItem[] }
-    | null
-    | undefined;
-  if (!reel || !Array.isArray(reel.items)) {
-    // Definitive "nothing live" — a success with no items.
-    return { ok: true, items: [] };
-  }
 
   // Step 3: map items.
   const items: MediaItem[] = [];
-  for (const raw of reel.items) {
+  for (const raw of story.items) {
     const item = mapStoryItem(raw);
     if (item) items.push(item);
   }
@@ -435,19 +427,24 @@ async function userIdFromProfilePage(
     return { id: null, note: `login wall (HTTP ${status})` };
   }
 
+  // The page embeds its data as JSON inside JSON — quotes arrive
+  // backslash-escaped, so patterns must run on the unescaped text.
+  const text = unescapeJsonText(html);
+
   const direct =
-    html.match(/"profilePage_(\d+)"/) ??
-    html.match(/"user_id"\s*:\s*"(\d+)"/) ??
-    html.match(/"pk"\s*:\s*"(\d+)"/);
+    text.match(/"profilePage_(\d+)"/) ??
+    text.match(/"user_id"\s*:\s*"(\d+)"/) ??
+    text.match(/"owner_id"\s*:\s*"(\d+)"/) ??
+    text.match(/"pk"\s*:\s*"(\d+)"/);
   if (direct) return { id: direct[1], note: "ok" };
 
   // Windowed search: the "id" nearest to this username's own mention.
   const needle = `"username":"${username}"`;
-  const at = html.indexOf(needle);
+  const at = text.indexOf(needle);
   if (at >= 0) {
-    const window = html.slice(
-      Math.max(0, at - 2000),
-      at + needle.length + 2000
+    const window = text.slice(
+      Math.max(0, at - 4000),
+      at + needle.length + 4000
     );
     const near = window.match(/"id"\s*:\s*"(\d+)"/);
     if (near) return { id: near[1], note: "ok" };
@@ -489,11 +486,12 @@ async function userIdFromEmbedPage(
     };
   }
 
+  const text = unescapeJsonText(html);
   const found =
-    html.match(/"owner"\s*:\s*{\s*"id"\s*:\s*"(\d+)"/) ??
-    html.match(/"user_id"\s*:\s*"(\d+)"/) ??
-    html.match(/"pk"\s*:\s*"(\d+)"/) ??
-    html.match(/instagram\.com\/p\/[^"]*"[^>]*data-user-id="(\d+)"/);
+    text.match(/"owner"\s*:\s*{\s*"id"\s*:\s*"(\d+)"/) ??
+    text.match(/"user_id"\s*:\s*"(\d+)"/) ??
+    text.match(/"owner_id"\s*:\s*"(\d+)"/) ??
+    text.match(/"pk"\s*:\s*"(\d+)"/);
   if (found) return { id: found[1], note: "ok" };
   return {
     id: null,
@@ -530,6 +528,149 @@ async function fetchStoryReel(
   if (viaWww.ok || viaWww.sessionInvalid) return viaWww;
 
   return viaMobile;
+}
+
+/**
+ * Instagram pages embed their data as JSON inside JSON strings, so
+ * quotes and slashes arrive backslash-escaped (\" and \/). Pattern
+ * searches and JSON extraction run on this normalised copy.
+ */
+function unescapeJsonText(text: string): string {
+  return text.replace(/\\"/g, '"').replace(/\\\//g, "/");
+}
+
+/**
+ * The account's live story items. Route order:
+ *   a. the api/v1 story feed (mobile host, then www) — a null reel
+ *      there is a DEFINITIVE "nothing live" (success, zero items);
+ *   b. the stories viewer page's embedded payload — since 2026-12-03
+ *      the whole api/v1 family answers this dedicated session with
+ *      Instagram's HTML 404 page on every host and egress, while the
+ *      pages themselves are served fine. The viewer page is fetched
+ *      with a plain GET only: registering a seen is a separate POST
+ *      the player makes, which this code never calls (the same
+ *      session-ssr pattern the Facebook routes use).
+ */
+async function fetchStoryItems(
+  username: string,
+  userId: string,
+  sessionCookie: string
+): Promise<
+  { ok: true; items: IgStoryItem[] } | { ok: false; error: string }
+> {
+  const feed = await fetchStoryReel(userId, username, sessionCookie);
+  if (feed.ok) {
+    const reel = feed.json?.reel as
+      | { items?: IgStoryItem[] }
+      | null
+      | undefined;
+    if (!reel || !Array.isArray(reel.items)) {
+      return { ok: true, items: [] };
+    }
+    return { ok: true, items: reel.items };
+  }
+  if (feed.sessionInvalid) return { ok: false, error: feed.error };
+
+  const viaPage = await storyItemsFromStoriesPage(username, sessionCookie);
+  if (viaPage.items) return { ok: true, items: viaPage.items };
+  return {
+    ok: false,
+    error: `${feed.error} | stories page: ${viaPage.note}`,
+  };
+}
+
+/** Story items from the viewer page's embedded reel payload. */
+async function storyItemsFromStoriesPage(
+  username: string,
+  sessionCookie: string
+): Promise<{ items: IgStoryItem[] | null; note: string }> {
+  let html: string;
+  let status = 0;
+  try {
+    const res = await igFetch(
+      `https://www.instagram.com/stories/${encodeURIComponent(username)}/`,
+      {
+        "User-Agent": getInstagramUserAgent(),
+        "Accept-Language": "en-US,en;q=0.9",
+        Cookie: sessionCookie,
+      },
+      AbortSignal.timeout(IG_TIMEOUT_MS)
+    );
+    status = res.status;
+    if (!res.ok) return { items: null, note: `HTTP ${status}` };
+    html = await res.text();
+  } catch (err) {
+    return {
+      items: null,
+      note: `request failed: ${redactInstagramCookieValues((err as Error).message)}`,
+    };
+  }
+  if (html.includes("/accounts/login")) {
+    return { items: null, note: `login wall (HTTP ${status})` };
+  }
+  const items = extractReelItems(html);
+  if (items) return { items, note: "ok" };
+  return {
+    items: null,
+    note: `no reel payload in page (HTTP ${status}, ${html.length} bytes)`,
+  };
+}
+
+/**
+ * Pull the reel's items array out of a stories page: find a reel
+ * anchor in the (unescaped) embedded data, then the first "items"
+ * array after it, extracted by bracket balancing and JSON-parsed.
+ * Returns null when no anchor yields a parseable array.
+ */
+function extractReelItems(html: string): IgStoryItem[] | null {
+  const text = unescapeJsonText(html);
+  const anchors = [
+    '"xdt_api__v1__feed__reels_media"',
+    '"reels_media"',
+    '"reel"',
+  ];
+  const starts = anchors
+    .map((a) => text.indexOf(a))
+    .filter((i) => i >= 0)
+    .sort((a, b) => a - b);
+  for (const start of starts) {
+    const itemsAt = text.indexOf('"items"', start);
+    if (itemsAt < 0) continue;
+    const raw = extractJsonArrayAfter(text, itemsAt);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) return parsed as IgStoryItem[];
+    } catch {
+      // Not the payload we want — try the next anchor.
+    }
+  }
+  return null;
+}
+
+/** The balanced [...] substring starting at the first '[' at/after `from`. */
+function extractJsonArrayAfter(text: string, from: number): string | null {
+  const start = text.indexOf("[", from);
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "[") depth++;
+    else if (ch === "]") {
+      depth--;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
 }
 
 function sessionExpiredError(): string {
