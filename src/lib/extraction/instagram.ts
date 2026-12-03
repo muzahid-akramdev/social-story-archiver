@@ -88,7 +88,13 @@ type IgStoryItem = {
 
 type ApiOutcome =
   | { ok: true; json: Record<string, unknown> }
-  | { ok: false; error: string; sessionInvalid: boolean };
+  | {
+      ok: false;
+      error: string;
+      sessionInvalid: boolean;
+      /** Short redacted snippet of the response body, for diagnostics. */
+      detail?: string;
+    };
 
 export async function fetchAndParseInstagramMedia(
   url: string,
@@ -252,9 +258,20 @@ async function igApiGet(
   }
 
   const text = await res.text();
+  const detail =
+    redactInstagramCookieValues(text)
+      .replace(/<[^>]*>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 160) || undefined;
 
   if (res.status === 401 || res.status === 403) {
-    return { ok: false, sessionInvalid: true, error: sessionExpiredError() };
+    return {
+      ok: false,
+      sessionInvalid: true,
+      error: sessionExpiredError(),
+      detail,
+    };
   }
 
   let json: Record<string, unknown> | null = null;
@@ -275,12 +292,14 @@ async function igApiGet(
           ok: false,
           sessionInvalid: true,
           error: sessionExpiredError(),
+          detail,
         };
       }
       return {
         ok: false,
         sessionInvalid: false,
         error: `${opts.step}: Instagram API answered status=fail (${redactInstagramCookieValues(message || "no message")})`,
+        detail,
       };
     }
     if (res.ok) return { ok: true, json };
@@ -291,12 +310,14 @@ async function igApiGet(
       ok: false,
       sessionInvalid: false,
       error: `${opts.step}: Instagram API returned HTTP ${res.status}`,
+      detail,
     };
   }
   return {
     ok: false,
     sessionInvalid: false,
     error: `${opts.step}: Instagram API returned a non-JSON response`,
+    detail,
   };
 }
 
@@ -311,22 +332,32 @@ function userIdFromProfileJson(
   return raw != null ? String(raw) : null;
 }
 
+/** One route's outcome, phrased for the combined diagnostic error. */
+function routeNote(outcome: ApiOutcome): string {
+  if (outcome.ok) return "answered OK but carried no user id";
+  const base = outcome.error.replace(/^[^:]+: /, "");
+  return outcome.detail ? `${base} — body: ${outcome.detail}` : base;
+}
+
 /**
- * Username → numeric user id, three routes in order:
+ * Username → numeric user id, four routes in order:
  *   a. www web_profile_info (the original route)
  *   b. i.instagram.com web_profile_info (mobile host)
  *   c. the profile page's own embedded data (SSR parse)
+ *   d. the profile embed page's embedded data
  * A session refusal (401/403/login_required) stops the chain at once —
  * host-hopping cannot fix a refused session and only adds risk. Any
  * other failure falls through to the next route; if all fail, the
- * FIRST route's error is reported so the visible diagnostic stays
- * stable.
+ * error reports EVERY route's outcome (with a short redacted body
+ * snippet) — the routes fail differently and the difference is the
+ * diagnosis.
  */
 async function resolveUserId(
   username: string,
   sessionCookie: string
 ): Promise<{ ok: true; userId: string } | { ok: false; error: string }> {
   const query = `username=${encodeURIComponent(username)}`;
+  const notes: string[] = [];
 
   const viaWww = await igApiGet(
     `https://www.instagram.com/api/v1/users/web_profile_info/?${query}`,
@@ -340,6 +371,7 @@ async function resolveUserId(
   } else if (viaWww.sessionInvalid) {
     return { ok: false, error: viaWww.error };
   }
+  notes.push(`www: ${routeNote(viaWww)}`);
 
   const viaMobile = await igApiGet(
     `https://i.instagram.com/api/v1/users/web_profile_info/?${query}`,
@@ -353,31 +385,33 @@ async function resolveUserId(
   } else if (viaMobile.sessionInvalid) {
     return { ok: false, error: viaMobile.error };
   }
+  notes.push(`mobile: ${routeNote(viaMobile)}`);
 
   const viaPage = await userIdFromProfilePage(username, sessionCookie);
-  if (viaPage) return { ok: true, userId: viaPage };
+  if (viaPage.id) return { ok: true, userId: viaPage.id };
+  notes.push(`page: ${viaPage.note}`);
 
-  if (!viaWww.ok) return { ok: false, error: viaWww.error };
-  if (!viaMobile.ok) return { ok: false, error: viaMobile.error };
+  const viaEmbed = await userIdFromEmbedPage(username, sessionCookie);
+  if (viaEmbed.id) return { ok: true, userId: viaEmbed.id };
+  notes.push(`embed: ${viaEmbed.note}`);
+
   return {
     ok: false,
-    error:
-      `Instagram returned no user for @${username} — the account ` +
-      "may have been renamed, deleted, or is not visible to the " +
-      "dedicated account.",
+    error: `profile lookup failed for @${username} — ${notes.join(" | ")}`,
   };
 }
 
 /**
- * Last-resort id lookup: the logged-in profile page embeds the
- * account's numeric id in its SSR data. Best-effort pattern search;
- * a login wall or a page without the markers yields null.
+ * Id lookup from the logged-in profile page's embedded SSR data.
+ * Best-effort pattern search; the note says what the page actually
+ * was (status, size, login wall) when no id is found.
  */
 async function userIdFromProfilePage(
   username: string,
   sessionCookie: string
-): Promise<string | null> {
+): Promise<{ id: string | null; note: string }> {
   let html: string;
+  let status = 0;
   try {
     const res = await igFetch(
       `https://www.instagram.com/${encodeURIComponent(username)}/`,
@@ -388,18 +422,24 @@ async function userIdFromProfilePage(
       },
       AbortSignal.timeout(IG_TIMEOUT_MS)
     );
-    if (!res.ok) return null;
+    status = res.status;
+    if (!res.ok) return { id: null, note: `HTTP ${status}` };
     html = await res.text();
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      id: null,
+      note: `request failed: ${redactInstagramCookieValues((err as Error).message)}`,
+    };
   }
-  if (html.includes("/accounts/login")) return null;
+  if (html.includes("/accounts/login")) {
+    return { id: null, note: `login wall (HTTP ${status})` };
+  }
 
   const direct =
     html.match(/"profilePage_(\d+)"/) ??
     html.match(/"user_id"\s*:\s*"(\d+)"/) ??
     html.match(/"pk"\s*:\s*"(\d+)"/);
-  if (direct) return direct[1];
+  if (direct) return { id: direct[1], note: "ok" };
 
   // Windowed search: the "id" nearest to this username's own mention.
   const needle = `"username":"${username}"`;
@@ -410,9 +450,55 @@ async function userIdFromProfilePage(
       at + needle.length + 2000
     );
     const near = window.match(/"id"\s*:\s*"(\d+)"/);
-    if (near) return near[1];
+    if (near) return { id: near[1], note: "ok" };
   }
-  return null;
+  return {
+    id: null,
+    note: `no id markers in page (HTTP ${status}, ${html.length} bytes)`,
+  };
+}
+
+/**
+ * Id lookup from the profile EMBED page, whose payload is smaller and
+ * more static than the full profile page: it embeds the owner object
+ * with the numeric id.
+ */
+async function userIdFromEmbedPage(
+  username: string,
+  sessionCookie: string
+): Promise<{ id: string | null; note: string }> {
+  let html: string;
+  let status = 0;
+  try {
+    const res = await igFetch(
+      `https://www.instagram.com/${encodeURIComponent(username)}/embed/`,
+      {
+        "User-Agent": getInstagramUserAgent(),
+        "Accept-Language": "en-US,en;q=0.9",
+        Cookie: sessionCookie,
+      },
+      AbortSignal.timeout(IG_TIMEOUT_MS)
+    );
+    status = res.status;
+    if (!res.ok) return { id: null, note: `HTTP ${status}` };
+    html = await res.text();
+  } catch (err) {
+    return {
+      id: null,
+      note: `request failed: ${redactInstagramCookieValues((err as Error).message)}`,
+    };
+  }
+
+  const found =
+    html.match(/"owner"\s*:\s*{\s*"id"\s*:\s*"(\d+)"/) ??
+    html.match(/"user_id"\s*:\s*"(\d+)"/) ??
+    html.match(/"pk"\s*:\s*"(\d+)"/) ??
+    html.match(/instagram\.com\/p\/[^"]*"[^>]*data-user-id="(\d+)"/);
+  if (found) return { id: found[1], note: "ok" };
+  return {
+    id: null,
+    note: `no id markers in embed page (HTTP ${status}, ${html.length} bytes)`,
+  };
 }
 
 /**
