@@ -4,6 +4,10 @@ import { syncExtractedMedia, SyncOutcome } from "@/lib/storage";
 import { getFacebookCookieForUser } from "@/lib/facebook-session";
 import { getServerFacebookCookie } from "@/lib/server-fb-session";
 import { getDedicatedFacebookCookie } from "@/lib/dedicated-fb-session";
+import {
+  getInstagramSessionCookie,
+  isInstagramConfigured,
+} from "@/lib/instagram-session";
 import { resolveFolderIdentity } from "@/lib/resolve-link";
 import { StoryFetchContext, WatchedLink } from "@/lib/types";
 
@@ -83,6 +87,70 @@ export async function recheckOneLink(
   crawlId?: string
 ): Promise<RecheckResult> {
   const db = supabaseServer();
+
+  // Instagram folders (added 2026-12-03) take a separate, simpler
+  // path: one dedicated-session route (src/lib/extraction/
+  // instagram.ts) — no story context, no per-user cookie, no Facebook
+  // identity resolution. Everything below this block is the Facebook
+  // path, unchanged.
+  //
+  // With IG_SESSION_COOKIE unset the feature is INERT and the folder
+  // is skipped gracefully: the checked timestamp moves, the failure
+  // counter does NOT (an unconfigured sweep is not a failure), and
+  // the result is a quiet zero so crawl_runs stay clean until the
+  // session is supplied.
+  if (link.platform === "instagram") {
+    if (!isInstagramConfigured()) {
+      await db
+        .from("watched_links")
+        .update({ last_checked_at: new Date().toISOString() })
+        .eq("id", link.id);
+      return {
+        ok: true,
+        newStories: 0,
+        skippedDuplicates: 0,
+        failed: 0,
+        errors: [],
+        archiveId: null,
+        zipPath: null,
+        zipSizeBytes: 0,
+      };
+    }
+
+    const igResult = await extractStoryMedia(
+      link.source_url,
+      "instagram",
+      null,
+      undefined,
+      null,
+      getInstagramSessionCookie()
+    );
+
+    if (!igResult.ok) {
+      await db
+        .from("watched_links")
+        .update({
+          last_checked_at: new Date().toISOString(),
+          consecutive_failures: link.consecutive_failures + 1,
+        })
+        .eq("id", link.id);
+      return { ok: false, error: igResult.error };
+    }
+
+    const igOutcome = await syncExtractedMedia(link, igResult.items, {
+      crawlId: crawlId ?? crypto.randomUUID(),
+    });
+
+    await db
+      .from("watched_links")
+      .update({
+        last_checked_at: new Date().toISOString(),
+        consecutive_failures: 0,
+      })
+      .eq("id", link.id);
+
+    return { ok: true, ...igOutcome };
+  }
 
   const cookie =
     getServerFacebookCookie() ?? (await getFacebookCookieForUser(link.user_id));

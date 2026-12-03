@@ -66,19 +66,21 @@ export default function LinkForm() {
 
       <label className="block mb-3">
         <span className="font-mono text-xs uppercase tracking-wide text-ink/70">
-          Profile or story link
+          Profile or story link — or an Instagram username
         </span>
         <input
-          type="url"
+          type="text"
           required
           value={sourceUrl}
           onChange={(e) => setSourceUrl(e.target.value)}
-          placeholder="https://facebook.com/… or …/stories/…"
+          placeholder="https://facebook.com/… or an Instagram @username"
           className={inputClass}
         />
         <span className="mt-1 block text-xs text-ink/50">
-          Either link creates a folder for that person — the crawler
-          checks it every 8 hours.
+          A Facebook link, an Instagram profile link, or just an
+          Instagram username — each creates a folder for that person,
+          and the crawler checks it every 8 hours. (The folder-type
+          choice below applies to Facebook folders only.)
         </span>
       </label>
 

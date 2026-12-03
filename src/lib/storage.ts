@@ -53,6 +53,14 @@ export async function syncExtractedMedia(
   ctx: SyncContext
 ): Promise<SyncOutcome> {
   const db = supabaseServer();
+  // CDN media answers a bare server fetch with 403 often enough that
+  // a browser UA + the platform's own referer is the reliable shape
+  // (Instagram items arrive on cdninstagram/fbcdn hosts and get the
+  // instagram.com referer; Facebook items keep facebook.com).
+  const mediaReferer =
+    link.platform === "instagram"
+      ? "https://www.instagram.com/"
+      : "https://www.facebook.com/";
   const outcome: SyncOutcome = {
     newStories: 0,
     skippedDuplicates: 0,
@@ -103,13 +111,13 @@ export async function syncExtractedMedia(
 
       // CDN media URLs are signed but host-checked: fbcdn answers a
       // bare server fetch with 403 often enough that a browser UA +
-      // Facebook referer is the reliable shape. A plain GET of a CDN
-      // file never registers a story view.
+      // the platform referer (mediaReferer, above) is the reliable
+      // shape. A plain GET of a CDN file never registers a story view.
       const res = await fetch(item.mediaUrl, {
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-          Referer: "https://www.facebook.com/",
+          Referer: mediaReferer,
           "Accept-Language": "en-US,en;q=0.9",
         },
       });
@@ -195,7 +203,7 @@ export async function syncExtractedMedia(
               headers: {
                 "User-Agent":
                   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                Referer: "https://www.facebook.com/",
+                Referer: mediaReferer,
                 "Accept-Language": "en-US,en;q=0.9",
               },
             });

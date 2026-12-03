@@ -104,6 +104,60 @@ export function decodeStoryPayload(payload: string): string | null {
   }
 }
 
+/**
+ * Instagram folder identity (added 2026-12-03): an Instagram folder is
+ * created from a username or a profile URL — there is no bucket/story
+ * id in the link, and the numeric user id is NOT derivable from the
+ * URL (extraction resolves it per crawl via the web API; see
+ * src/lib/extraction/instagram.ts). Everything this app needs to store
+ * is the canonical profile URL, so this helper is the whole resolver:
+ * it accepts a full instagram.com URL (profile or story link), a bare
+ * username, or an @handle, and returns the bare username.
+ */
+export function parseInstagramUsername(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const HANDLE = /^[A-Za-z0-9._]{1,30}$/;
+
+  // Bare username or @handle (no scheme, no path).
+  if (!trimmed.includes("/") && !trimmed.includes(":")) {
+    const handle = trimmed.replace(/^@/, "");
+    return HANDLE.test(handle) ? handle : null;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (!url.hostname.includes("instagram.com")) return null;
+
+  const segments = url.pathname.split("/").filter(Boolean);
+  if (segments.length === 0) return null;
+
+  // Story link: /stories/{username}/{mediaId}/ — the username is the
+  // folder identity; the specific story id is not needed (the crawl
+  // archives whatever stories are live).
+  if (segments[0] === "stories") {
+    return segments[1] && HANDLE.test(segments[1]) ? segments[1] : null;
+  }
+
+  // Instagram's own app paths are not usernames.
+  const RESERVED = new Set([
+    "p", "reel", "reels", "explore", "accounts", "direct", "stories",
+    "tv", "about", "developer", "legal", "web", "graphql",
+  ]);
+  if (RESERVED.has(segments[0])) return null;
+  return HANDLE.test(segments[0]) ? segments[0] : null;
+}
+
+/** Canonical profile URL stored as an Instagram folder's source_url. */
+export function instagramProfileUrl(username: string): string {
+  return `https://www.instagram.com/${username}/`;
+}
+
 export function isMockMode(): boolean {
   return process.env.MOCK_EXTRACTION === "true";
 }

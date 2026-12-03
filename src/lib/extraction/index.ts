@@ -1,5 +1,6 @@
 import { Platform, ExtractionResult, StoryFetchContext } from "@/lib/types";
 import { fetchAndParseFacebookMedia } from "./facebook";
+import { fetchAndParseInstagramMedia } from "./instagram";
 
 /**
  * The one function the rest of the app calls. `cookie`, if given, is a
@@ -11,22 +12,24 @@ import { fetchAndParseFacebookMedia } from "./facebook";
  * DEDICATED account's session from the FB_SESSION_COOKIE server env
  * (see src/lib/dedicated-fb-session.ts) and enables the session-ssr
  * strategy — query-only, never a view-logging call.
+ * `igSessionCookie`, when given, is the DEDICATED Instagram account's
+ * session from the IG_SESSION_COOKIE server env (see
+ * src/lib/instagram-session.ts) — the only Instagram route, also
+ * query-only. Facebook callers leave it unset.
  */
 export async function extractStoryMedia(
   url: string,
   platform: Platform,
   cookie?: string | null,
   storyContext?: StoryFetchContext,
-  sessionCookie?: string | null
+  sessionCookie?: string | null,
+  igSessionCookie?: string | null
 ): Promise<ExtractionResult> {
   switch (platform) {
     case "facebook":
       return fetchAndParseFacebookMedia(url, cookie, storyContext, sessionCookie);
     case "instagram":
-      return {
-        ok: false,
-        error: "Instagram extraction isn't built yet (Facebook first).",
-      };
+      return fetchAndParseInstagramMedia(url, igSessionCookie);
   }
 }
 
