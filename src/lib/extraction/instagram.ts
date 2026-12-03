@@ -228,6 +228,7 @@ async function igApiGet(
   username: string,
   opts: IgApiOptions
 ): Promise<ApiOutcome> {
+  const csrf = instagramCookieValue(cookie, "csrftoken");
   let res: IgFetchResult;
   try {
     res = await igFetch(
@@ -238,6 +239,12 @@ async function igApiGet(
         Cookie: cookie,
         "X-IG-App-ID": opts.mobile ? IG_ANDROID_APP_ID : IG_APP_ID,
         "X-ASBD-ID": "129477",
+        // The web app sends its csrftoken cookie back as a header on
+        // api calls; without it Instagram answers api/v1 GETs with
+        // the HTML 404 page (observed live 2026-12-03).
+        ...(csrf ? { "X-CSRFToken": csrf } : {}),
+        "X-IG-WWW-Claim": "0",
+        "X-Requested-With": "XMLHttpRequest",
         Referer: `https://www.instagram.com/${encodeURIComponent(username)}/`,
       },
       AbortSignal.timeout(IG_TIMEOUT_MS)
@@ -484,7 +491,10 @@ async function userIdFromProfilePage(
   if (near) return { id: near, note: "ok" };
 
   // Diagnostic: show what actually surrounds the username's first
-  // mention, so the payload's real shape is visible in the error.
+  // mention, so the payload's real shape is visible in the error —
+  // plus what page this even is (title), whether the bare handle
+  // appears anywhere at all, and whether the page carries the
+  // fb_dtsg token the GraphQL route would need.
   const needle = `"username":"${username}"`;
   const at = text.indexOf(needle);
   const glimpse =
@@ -495,9 +505,19 @@ async function userIdFromProfilePage(
           .replace(/\s+/g, " ")
           .trim()
       : "username absent from page text";
+  const title = (html.match(/<title>([^<]*)<\/title>/)?.[1] ?? "no title")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  const handleCount = html.split(username).length - 1;
+  const hasDtsg =
+    html.includes("DTSGInitialData") || html.includes("fb_dtsg");
   return {
     id: null,
-    note: `no id markers in page (HTTP ${status}, ${html.length} bytes; near: ${glimpse})`,
+    note:
+      `no id markers in page (HTTP ${status}, ${html.length} bytes; ` +
+      `title: ${title}; handle x${handleCount}; dtsg: ${hasDtsg ? "yes" : "no"}; ` +
+      `near: ${glimpse})`,
   };
 }
 
