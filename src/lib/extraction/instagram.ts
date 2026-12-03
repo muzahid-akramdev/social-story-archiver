@@ -64,6 +64,15 @@ export const IG_NOT_CONFIGURED_ERROR =
 
 // Instagram's own web client id, sent by instagram.com in the browser.
 const IG_APP_ID = "936619743392459";
+// The Android app's client id + UA, for the i.instagram.com host —
+// the story feed endpoint is a mobile-API endpoint and the www host
+// answers it 404 for web sessions (observed live 2026-12-03: every
+// check failed "Instagram API returned HTTP 404" while the account
+// itself was public and visible).
+const IG_ANDROID_APP_ID = "567067343352427";
+const IG_MOBILE_UA =
+  "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2217; " +
+  "samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)";
 const IG_TIMEOUT_MS = 15_000;
 
 type IgCandidate = { url?: string; width?: number; height?: number };
@@ -104,33 +113,14 @@ export async function fetchAndParseInstagramMedia(
     };
   }
 
-  // Step 1: username → numeric user id.
-  const profile = await igApiGet(
-    `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
-    sessionCookie,
-    username
-  );
-  if (!profile.ok) return { ok: false, error: profile.error };
+  // Step 1: username → numeric user id (multi-route, see below).
+  const resolved = await resolveUserId(username, sessionCookie);
+  if (!resolved.ok) return { ok: false, error: resolved.error };
+  const userId = resolved.userId;
 
-  const user = (profile.json?.data as Record<string, unknown> | undefined)
-    ?.user as Record<string, unknown> | undefined;
-  const userId = user?.id != null ? String(user.id) : null;
-  if (!userId) {
-    return {
-      ok: false,
-      error:
-        `Instagram returned no user for @${username} — the account ` +
-        "may have been renamed, deleted, or is not visible to the " +
-        "dedicated account.",
-    };
-  }
-
-  // Step 2: the account's live story reel.
-  const story = await igApiGet(
-    `https://www.instagram.com/api/v1/feed/user/${encodeURIComponent(userId)}/story/`,
-    sessionCookie,
-    username
-  );
+  // Step 2: the account's live story reel (mobile host first — the
+  // www host 404s this endpoint for web sessions).
+  const story = await fetchStoryReel(userId, username, sessionCookie);
   if (!story.ok) return { ok: false, error: story.error };
 
   const reel = story.json?.reel as
@@ -151,19 +141,27 @@ export async function fetchAndParseInstagramMedia(
   return { ok: true, items };
 }
 
+type IgApiOptions = {
+  /** Short label prefixed to error text, e.g. "profile lookup (www)". */
+  step: string;
+  /** Use the mobile host's UA + Android app id (i.instagram.com). */
+  mobile?: boolean;
+};
+
 async function igApiGet(
   apiUrl: string,
   cookie: string,
-  username: string
+  username: string,
+  opts: IgApiOptions
 ): Promise<ApiOutcome> {
   let res: Response;
   try {
     res = await fetch(apiUrl, {
       headers: {
-        "User-Agent": getInstagramUserAgent(),
+        "User-Agent": opts.mobile ? IG_MOBILE_UA : getInstagramUserAgent(),
         "Accept-Language": "en-US,en;q=0.9",
         Cookie: cookie,
-        "X-IG-App-ID": IG_APP_ID,
+        "X-IG-App-ID": opts.mobile ? IG_ANDROID_APP_ID : IG_APP_ID,
         "X-ASBD-ID": "129477",
         Referer: `https://www.instagram.com/${encodeURIComponent(username)}/`,
       },
@@ -174,7 +172,7 @@ async function igApiGet(
     return {
       ok: false,
       sessionInvalid: false,
-      error: `Instagram request failed: ${redactInstagramCookieValues((err as Error).message)}`,
+      error: `${opts.step}: Instagram request failed: ${redactInstagramCookieValues((err as Error).message)}`,
     };
   }
 
@@ -207,7 +205,7 @@ async function igApiGet(
       return {
         ok: false,
         sessionInvalid: false,
-        error: `Instagram API answered status=fail (${redactInstagramCookieValues(message || "no message")})`,
+        error: `${opts.step}: Instagram API answered status=fail (${redactInstagramCookieValues(message || "no message")})`,
       };
     }
     if (res.ok) return { ok: true, json };
@@ -217,14 +215,163 @@ async function igApiGet(
     return {
       ok: false,
       sessionInvalid: false,
-      error: `Instagram API returned HTTP ${res.status}`,
+      error: `${opts.step}: Instagram API returned HTTP ${res.status}`,
     };
   }
   return {
     ok: false,
     sessionInvalid: false,
-    error: "Instagram API returned a non-JSON response",
+    error: `${opts.step}: Instagram API returned a non-JSON response`,
   };
+}
+
+/** The user id out of a web_profile_info payload (web + mobile shapes). */
+function userIdFromProfileJson(
+  json: Record<string, unknown>
+): string | null {
+  const dataUser = (json?.data as Record<string, unknown> | undefined)
+    ?.user as Record<string, unknown> | undefined;
+  const topUser = json?.user as Record<string, unknown> | undefined;
+  const raw = dataUser?.id ?? topUser?.pk ?? topUser?.id;
+  return raw != null ? String(raw) : null;
+}
+
+/**
+ * Username → numeric user id, three routes in order:
+ *   a. www web_profile_info (the original route)
+ *   b. i.instagram.com web_profile_info (mobile host)
+ *   c. the profile page's own embedded data (SSR parse)
+ * A session refusal (401/403/login_required) stops the chain at once —
+ * host-hopping cannot fix a refused session and only adds risk. Any
+ * other failure falls through to the next route; if all fail, the
+ * FIRST route's error is reported so the visible diagnostic stays
+ * stable.
+ */
+async function resolveUserId(
+  username: string,
+  sessionCookie: string
+): Promise<{ ok: true; userId: string } | { ok: false; error: string }> {
+  const query = `username=${encodeURIComponent(username)}`;
+
+  const viaWww = await igApiGet(
+    `https://www.instagram.com/api/v1/users/web_profile_info/?${query}`,
+    sessionCookie,
+    username,
+    { step: "profile lookup (www)" }
+  );
+  if (viaWww.ok) {
+    const id = userIdFromProfileJson(viaWww.json);
+    if (id) return { ok: true, userId: id };
+  } else if (viaWww.sessionInvalid) {
+    return { ok: false, error: viaWww.error };
+  }
+
+  const viaMobile = await igApiGet(
+    `https://i.instagram.com/api/v1/users/web_profile_info/?${query}`,
+    sessionCookie,
+    username,
+    { step: "profile lookup (mobile)", mobile: true }
+  );
+  if (viaMobile.ok) {
+    const id = userIdFromProfileJson(viaMobile.json);
+    if (id) return { ok: true, userId: id };
+  } else if (viaMobile.sessionInvalid) {
+    return { ok: false, error: viaMobile.error };
+  }
+
+  const viaPage = await userIdFromProfilePage(username, sessionCookie);
+  if (viaPage) return { ok: true, userId: viaPage };
+
+  if (!viaWww.ok) return { ok: false, error: viaWww.error };
+  if (!viaMobile.ok) return { ok: false, error: viaMobile.error };
+  return {
+    ok: false,
+    error:
+      `Instagram returned no user for @${username} — the account ` +
+      "may have been renamed, deleted, or is not visible to the " +
+      "dedicated account.",
+  };
+}
+
+/**
+ * Last-resort id lookup: the logged-in profile page embeds the
+ * account's numeric id in its SSR data. Best-effort pattern search;
+ * a login wall or a page without the markers yields null.
+ */
+async function userIdFromProfilePage(
+  username: string,
+  sessionCookie: string
+): Promise<string | null> {
+  let html: string;
+  try {
+    const res = await fetch(
+      `https://www.instagram.com/${encodeURIComponent(username)}/`,
+      {
+        headers: {
+          "User-Agent": getInstagramUserAgent(),
+          "Accept-Language": "en-US,en;q=0.9",
+          Cookie: sessionCookie,
+        },
+        redirect: "follow",
+        signal: AbortSignal.timeout(IG_TIMEOUT_MS),
+      }
+    );
+    if (!res.ok) return null;
+    html = await res.text();
+  } catch {
+    return null;
+  }
+  if (html.includes("/accounts/login")) return null;
+
+  const direct =
+    html.match(/"profilePage_(\d+)"/) ??
+    html.match(/"user_id"\s*:\s*"(\d+)"/) ??
+    html.match(/"pk"\s*:\s*"(\d+)"/);
+  if (direct) return direct[1];
+
+  // Windowed search: the "id" nearest to this username's own mention.
+  const needle = `"username":"${username}"`;
+  const at = html.indexOf(needle);
+  if (at >= 0) {
+    const window = html.slice(
+      Math.max(0, at - 2000),
+      at + needle.length + 2000
+    );
+    const near = window.match(/"id"\s*:\s*"(\d+)"/);
+    if (near) return near[1];
+  }
+  return null;
+}
+
+/**
+ * The live story reel for a user id. The endpoint is a mobile-API
+ * endpoint: try i.instagram.com with the mobile identity first, then
+ * the www host. A session refusal stops the chain (see resolveUserId).
+ */
+async function fetchStoryReel(
+  userId: string,
+  username: string,
+  sessionCookie: string
+): Promise<ApiOutcome> {
+  const path = `api/v1/feed/user/${encodeURIComponent(userId)}/story/`;
+
+  const viaMobile = await igApiGet(
+    `https://i.instagram.com/${path}`,
+    sessionCookie,
+    username,
+    { step: "story feed (mobile)", mobile: true }
+  );
+  if (viaMobile.ok || viaMobile.sessionInvalid) return viaMobile;
+
+  const viaWww = await igApiGet(
+    `https://www.instagram.com/${path}`,
+    sessionCookie,
+    username,
+    { step: "story feed (www)" }
+  );
+  if (viaWww.ok || viaWww.sessionInvalid) return viaWww;
+
+  return viaMobile;
 }
 
 function sessionExpiredError(): string {
