@@ -148,16 +148,92 @@ type IgApiOptions = {
   mobile?: boolean;
 };
 
+/* ------------------------------------------------------------------ */
+/* Egress routing (added 2026-12-03, mirroring facebook.ts).           */
+/*                                                                     */
+/* Instagram's api/v1 answers Vercel's datacenter IPs with a bare      */
+/* HTTP 404 on every call — profile lookup on both hosts AND the       */
+/* profile page itself came back empty while the same account is       */
+/* public and visible elsewhere (observed live 2026-12-03). This is     */
+/* the same IP-gating disease the Facebook session routes had, cured   */
+/* there by the fb-egress Cloudflare Worker. So when                   */
+/* FB_EGRESS_PROXY_URL + FB_EGRESS_PROXY_SECRET are set (the same      */
+/* env pair the Facebook routes use), every Instagram fetch below is   */
+/* tunnelled through that Worker — its allowlist now includes          */
+/* instagram.com / cdninstagram.com. The requests themselves are       */
+/* identical (same headers, same cookie, query-only GETs — the         */
+/* never-seen guard is untouched); only their egress differs. When     */
+/* the env vars are unset, igFetch is a plain direct fetch.            */
+/* ------------------------------------------------------------------ */
+
+type IgFetchResult = {
+  ok: boolean;
+  status: number;
+  url: string;
+  text: () => Promise<string>;
+};
+
+function egressProxyConfig(): { url: string; secret: string } | null {
+  const url = process.env.FB_EGRESS_PROXY_URL?.trim();
+  const secret = process.env.FB_EGRESS_PROXY_SECRET?.trim();
+  return url && secret ? { url, secret } : null;
+}
+
+async function igFetch(
+  url: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal
+): Promise<IgFetchResult> {
+  const proxy = egressProxyConfig();
+  if (!proxy) {
+    const res = await fetch(url, {
+      headers,
+      redirect: "follow",
+      signal,
+    });
+    const bodyText = await res.text();
+    return {
+      ok: res.ok,
+      status: res.status,
+      url: res.url,
+      text: async () => bodyText,
+    };
+  }
+  const proxyRes = await fetch(proxy.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Egress-Secret": proxy.secret,
+    },
+    body: JSON.stringify({ url, method: "GET", headers, body: null }),
+    signal,
+  });
+  const bodyText = await proxyRes.text();
+  if (!proxyRes.ok) {
+    throw new Error(`egress proxy answered HTTP ${proxyRes.status}`);
+  }
+  const upstreamStatus = Number(
+    proxyRes.headers.get("x-egress-upstream-status") ?? proxyRes.status
+  );
+  return {
+    ok: upstreamStatus >= 200 && upstreamStatus < 300,
+    status: upstreamStatus,
+    url: proxyRes.headers.get("x-egress-final-url") ?? url,
+    text: async () => bodyText,
+  };
+}
+
 async function igApiGet(
   apiUrl: string,
   cookie: string,
   username: string,
   opts: IgApiOptions
 ): Promise<ApiOutcome> {
-  let res: Response;
+  let res: IgFetchResult;
   try {
-    res = await fetch(apiUrl, {
-      headers: {
+    res = await igFetch(
+      apiUrl,
+      {
         "User-Agent": opts.mobile ? IG_MOBILE_UA : getInstagramUserAgent(),
         "Accept-Language": "en-US,en;q=0.9",
         Cookie: cookie,
@@ -165,9 +241,8 @@ async function igApiGet(
         "X-ASBD-ID": "129477",
         Referer: `https://www.instagram.com/${encodeURIComponent(username)}/`,
       },
-      redirect: "follow",
-      signal: AbortSignal.timeout(IG_TIMEOUT_MS),
-    });
+      AbortSignal.timeout(IG_TIMEOUT_MS)
+    );
   } catch (err) {
     return {
       ok: false,
@@ -304,17 +379,14 @@ async function userIdFromProfilePage(
 ): Promise<string | null> {
   let html: string;
   try {
-    const res = await fetch(
+    const res = await igFetch(
       `https://www.instagram.com/${encodeURIComponent(username)}/`,
       {
-        headers: {
-          "User-Agent": getInstagramUserAgent(),
-          "Accept-Language": "en-US,en;q=0.9",
-          Cookie: sessionCookie,
-        },
-        redirect: "follow",
-        signal: AbortSignal.timeout(IG_TIMEOUT_MS),
-      }
+        "User-Agent": getInstagramUserAgent(),
+        "Accept-Language": "en-US,en;q=0.9",
+        Cookie: sessionCookie,
+      },
+      AbortSignal.timeout(IG_TIMEOUT_MS)
     );
     if (!res.ok) return null;
     html = await res.text();

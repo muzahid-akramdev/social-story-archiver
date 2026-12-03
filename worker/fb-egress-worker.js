@@ -15,7 +15,11 @@
 // - POST only, gated by a shared secret (EGRESS_SECRET env var,
 //   compared against the x-egress-secret header). No secret, no fetch.
 // - Destination hosts are allowlisted to facebook.com / fbcdn.net
-//   (and subdomains) — even with the secret this is not an open proxy.
+//   and, since 2026-12-03, instagram.com / cdninstagram.com (and
+//   subdomains of all four) — Instagram's API answers Vercel's IPs
+//   with the same refusal pattern Facebook used (bare HTTP 404 on
+//   every api/v1 call), so the Instagram extractor egresses here too.
+//   Even with the secret this is not an open proxy.
 // - It is a dumb pipe: it forwards method/headers/body verbatim and
 //   returns the response verbatim. All extraction logic, the
 //   never-seen guard (query-only, never the seen-mutation family),
@@ -50,7 +54,9 @@ export default {
     const host = target.hostname;
     if (
       !/(^|\.)facebook\.com$/.test(host) &&
-      !/(^|\.)fbcdn\.net$/.test(host)
+      !/(^|\.)fbcdn\.net$/.test(host) &&
+      !/(^|\.)instagram\.com$/.test(host) &&
+      !/(^|\.)cdninstagram\.com$/.test(host)
     ) {
       return new Response("host not allowed", { status: 403 });
     }
