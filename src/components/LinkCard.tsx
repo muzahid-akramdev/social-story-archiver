@@ -41,12 +41,49 @@ export default function LinkCard({
 }) {
   const router = useRouter();
   const [rechecking, setRechecking] = useState(false);
+  const [recheckMsg, setRecheckMsg] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   async function handleRecheck() {
     setRechecking(true);
+    setRecheckMsg(null);
     try {
-      await fetch(`/api/links/${link.id}/recheck`, { method: "POST" });
+      const res = await fetch(`/api/links/${link.id}/recheck`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => null);
+      const r = data?.recheck;
+      if (r?.ok) {
+        const parts = [
+          `${r.newStories} new`,
+          `${r.skippedDuplicates} already archived`,
+        ];
+        if (r.failed > 0) parts.push(`${r.failed} failed`);
+        setRecheckMsg({
+          ok: r.failed === 0,
+          text:
+            `Checked just now — ${parts.join(", ")}.` +
+            (r.failed > 0 && r.errors?.[0] ? ` ${r.errors[0]}` : ""),
+        });
+      } else if (r) {
+        setRecheckMsg({
+          ok: false,
+          text:
+            r.error === "backoff"
+              ? "Skipped — this folder is in failure backoff."
+              : `Check failed: ${r.error}`,
+        });
+      } else {
+        setRecheckMsg({
+          ok: false,
+          text: `Check failed: ${data?.error ?? `HTTP ${res.status}`}`,
+        });
+      }
       router.refresh();
+    } catch {
+      setRecheckMsg({ ok: false, text: "Check failed: network error." });
     } finally {
       setRechecking(false);
     }
@@ -131,6 +168,15 @@ export default function LinkCard({
         </button>
         <DeleteFolderButton linkId={link.id} variant="paper" />
       </div>
+      {recheckMsg && (
+        <p
+          className={`mt-3 break-words text-xs leading-relaxed ${
+            recheckMsg.ok ? "text-ink/60" : "text-rust"
+          }`}
+        >
+          {recheckMsg.text}
+        </p>
+      )}
     </div>
   );
 }
